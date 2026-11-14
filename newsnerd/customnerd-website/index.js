@@ -1315,8 +1315,13 @@ const generatePDF = () => {
                 }
                 const titleText = (c.title_original || c.title || c.url || ('Source ' + (idx + 1))).toString();
                 const sourceText = (c.journal || c.source || c.author_name || '').toString();
-                const biasText = (c.bias || '').toString();
-                const factText = (c.factuality || '').toString();
+                // Ratings live on the Ground News record (and source_factuality),
+                // not on c.bias / c.factuality, which left these cells blank.
+                const gn = (c._groundnews && typeof c._groundnews === 'object') ? c._groundnews : {};
+                const biasText = String(c.bias || gn.bias || '').replace(/^Not Detected$/i, '');
+                const factRaw = String(c.factuality || gn.factuality || c.source_factuality || '');
+                const factText = /^(unknown|not detected)$/i.test(factRaw) ? ''
+                    : factRaw.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
                 const dateText = c.date ? new Date(c.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '';
 
                 // # column
@@ -1329,24 +1334,34 @@ const generatePDF = () => {
                 doc.setFont('helvetica', 'bold');
                 doc.setFontSize(9);
                 doc.setTextColor(...C_INK);
-                const titleLines = doc.splitTextToSize(titleText, cols[2].x + colTitleW - (cols[1].x + 4));
-                titleLines.slice(0, 2).forEach((ln, li) => doc.text(ln, cols[1].x + 4, y + 10 + li * 11));
+                // Wrap to the title column only (the old width was about twice
+                // the column and ran into SOURCE); mark cut titles with '...'.
+                const titleLines = doc.splitTextToSize(titleText, colTitleW - 8);
+                const shownTitle = titleLines.slice(0, 2);
+                if (titleLines.length > 2) {
+                    let last = shownTitle[1];
+                    while (last && doc.getTextWidth(last + '...') > colTitleW - 8) last = last.slice(0, -1);
+                    shownTitle[1] = last + '...';
+                }
+                shownTitle.forEach((ln, li) => doc.text(ln, cols[1].x + 4, y + 10 + li * 11));
 
                 // Source (truncated, 1 line)
                 doc.setFont('helvetica', 'normal');
                 doc.setFontSize(8);
                 doc.setTextColor(...C_INK_2);
-                const srcText = sourceText.length > 22 ? sourceText.slice(0, 20) + '…' : sourceText;
-                if (srcText) doc.text(srcText, cols[2].x + 4, y + 10);
+                doc.splitTextToSize(sourceText, colSrcW - 6).slice(0, 2)
+                    .forEach((ln, li) => doc.text(ln, cols[2].x + 4, y + 10 + li * 10));
 
                 // URL (truncated, second line of title cell)
-                if (c.url) {
+                const linkUrl = String(c.resolved_source_url || c.url || '');
+                if (linkUrl) {
                     doc.setFont('helvetica', 'normal');
                     doc.setFontSize(7);
-                    doc.setTextColor(...C_MUTED);
-                    const urlLines = doc.splitTextToSize(c.url, colTitleW - 8);
-                    const urlLine = (urlLines[0] || '').slice(0, 60);
-                    if (urlLine) doc.text(urlLine, cols[1].x + 4, y + 30);
+                    doc.setTextColor(...C_ACCENT);
+                    let urlLine = linkUrl.replace(/^https?:\/\//, '');
+                    while (urlLine.length > 4 && doc.getTextWidth(urlLine) > colTitleW - 8) urlLine = urlLine.slice(0, -4) + '...';
+                    // Clickable; the full address is listed after the table.
+                    doc.textWithLink(urlLine, cols[1].x + 4, y + 30, { url: linkUrl });
                 }
 
                 // Bias pill
@@ -1385,6 +1400,27 @@ const generatePDF = () => {
                 doc.setDrawColor(230, 232, 240);
                 doc.setLineWidth(0.3);
                 doc.line(M, y, M + CONTENT_W, y);
+            });
+
+            // Full, clickable source addresses (the table cell is truncated).
+            y += 18;
+            ensureSpace(30);
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(9);
+            doc.setTextColor(...C_INK);
+            doc.text('Source links', M, y);
+            y += 14;
+            citations.forEach((c, idx) => {
+                const linkUrl = String(c.resolved_source_url || c.url || '');
+                if (!linkUrl) return;
+                doc.setFont('helvetica', 'normal');
+                doc.setFontSize(7.5);
+                const lines = doc.splitTextToSize(linkUrl, CONTENT_W - 22);
+                ensureSpace(lines.length * 10 + 4);
+                doc.setTextColor(...C_ACCENT);
+                doc.text('[' + (idx + 1) + ']', M, y);
+                lines.forEach((ln, li) => doc.textWithLink(ln, M + 22, y + li * 10, { url: linkUrl }));
+                y += lines.length * 10 + 4;
             });
             return true;
         }
