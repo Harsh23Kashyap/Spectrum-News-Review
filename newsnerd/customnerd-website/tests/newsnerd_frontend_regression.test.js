@@ -18,6 +18,7 @@ assert(!/decodeHTML\(format/.test(indexJs), 'escaped markup must not be decoded 
 assert(!indexJs.includes('decodeHTML(formattedReferences)'));
 assert(!indexJs.includes('decodeHTML(formattedGoogleReferences)'));
 assert(referenceJs.includes("['http:', 'https:'].includes(parsed.protocol)"), 'reference URLs must be protocol-checked');
+{ const a = indexJs.slice(indexJs.indexOf('const analysisUrl = `reference.html?'), indexJs.indexOf('\n', indexJs.indexOf('const analysisUrl = `reference.html?'))); assert(a.includes('&result=${encodeURIComponent(referenceResultId)}'), 'Sources-panel Analyze links must carry the answer snapshot id (PR #9)'); }
 
 const sandbox = {};
 vm.runInNewContext([

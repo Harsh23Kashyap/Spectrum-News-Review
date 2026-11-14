@@ -5573,3 +5573,9 @@ body.is-search-mode-pipeline .nn-pipeline-live-sources{border-radius:14px!import
 .nn-doc-single-publisher,.nn-doc-cross-publisher-caveat{display:block;box-sizing:border-box;margin:20px 0 0!important;padding:14px 16px!important;border:1px solid #D7E5F6!important;border-left:3px solid #6794DC!important;border-radius:10px!important;background:#F1F6FD!important;color:#294773!important;line-height:1.55!important}
 .nn-doc-stats-advanced{margin:16px 0 0!important}
 @media(max-width:700px){.nn-doc-question{margin-bottom:18px!important}.nn-doc-single-publisher,.nn-doc-cross-publisher-caveat{margin-top:18px!important}}
+
+/* Ground News factuality rating credit (outlet-level rating, linked to its ground.news page) */
+.nn-gn-credit { display:block; margin:2px 0 8px; font-size:11px; color:#2058AE; text-decoration:none; }
+.nn-gn-credit:hover, .nn-gn-credit:focus-visible { text-decoration:underline; }
+a.nn-gn-rating { text-decoration:none; }
+a.nn-gn-rating:hover, a.nn-gn-rating:focus-visible { text-decoration:underline; }

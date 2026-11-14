@@ -19,6 +19,7 @@ from collections import Counter
 
 import requests
 from newsapi import NewsApiClient
+import openai_translation
 
 EL_PAIS_RSS_URL = "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada"
 EL_PAIS_RSS_FALLBACK_URL = "https://elpais.com/rss/elpais/portada.xml"
@@ -444,7 +445,23 @@ GENERIC_QUERY_STOPWORDS = {
     "sur", "avec", "pour", "dans", "quoi", "quel", "quelle", "quelles", "quels",
     "neueste", "nachrichten", "aktuell", "heute", "nieuwste", "nieuws", "vandaag",
     "ostanni", "останні", "novini", "новини", "onovlennya", "оновлення",
-    "последние", "новости", "обновления"
+    "последние", "новости", "обновления",
+    # French / Spanish / German / Dutch function words (accent-folded). Left out
+    # on purpose because they are also English words: die, war, son, door, sin.
+    "des", "les", "une", "aux", "est", "qui", "que", "par", "pas", "ses", "leur", "leurs",
+    "cette", "ces", "mais", "plus", "elle", "ils", "apres", "avant", "entre", "selon",
+    "contre", "sans", "sous", "vers", "chez", "comme", "ont", "sont", "etre", "mise", "mises",
+    "jour", "direct",
+    "las", "los", "una", "uno", "unos", "unas", "del", "por", "con", "sus", "tras", "ante",
+    "desde", "hasta", "segun", "contra", "mas", "este", "esta", "estos", "estas", "ese", "esa",
+    "ser", "fue", "han", "hay", "ultima", "ultimo", "actualizacion", "actualizaciones",
+    "der", "das", "den", "dem", "ein", "eine", "einen", "einem", "einer", "und", "oder", "mit",
+    "von", "vom", "zum", "zur", "fur", "auf", "aus", "bei", "nach", "uber", "unter", "vor",
+    "gegen", "ist", "sind", "wird", "werden", "haben", "sich", "nicht", "auch", "wie",
+    "letzte", "aktuelle", "neuesten",
+    "het", "een", "van", "voor", "met", "aan", "bij", "uit", "naar", "tegen", "onder",
+    "zijn", "wordt", "worden", "heeft", "niet", "ook", "als", "wat", "dat", "deze", "dit",
+    "laatste",
 }
 HIGH_SIGNAL_GENERIC_TERMS = {
     "super", "bowl", "world", "cup", "game", "match", "partido",
@@ -724,6 +741,16 @@ def _normalize_factuality(factuality):
     if value in {"unknown", "unk"}:
         return "unknown"
     return FACTUALITY_DEFAULT
+
+
+def _fold_latin_accents(text):
+    """élections -> elections, für -> fur; other scripts (Cyrillic й, Devanagari) unchanged."""
+    out = []
+    for ch in unicodedata.normalize("NFD", str(text or "")):
+        if unicodedata.combining(ch) and out and "a" <= out[-1].lower() <= "z":
+            continue
+        out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out))
 
 
 def _normalize_text(value):
@@ -1180,24 +1207,45 @@ def _record_translation_metric(source_language, target_language, elapsed_seconds
             label_entry["translated_calls"] = int(label_entry.get("translated_calls", 0)) + 1
 
 
+_GOOGLE_BLOCK_SECONDS = 30 * 60
+_google_blocked_until = 0.0
+
+
+def _note_google_failure(exc):
+    """Google's free endpoints answer 429 when rate limited; skip them for a while."""
+    global _google_blocked_until
+    message = str(exc)
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 429 or "429" in message or "too many" in message.lower():
+        if time.time() >= _google_blocked_until:
+            print(f"[Translate] Google rate limited; using OpenAI for {_GOOGLE_BLOCK_SECONDS // 60} minutes")
+        _google_blocked_until = time.time() + _GOOGLE_BLOCK_SECONDS
+
+
+def _google_translate_blocked():
+    return time.time() < _google_blocked_until
+
+
+def _normalize_google_translate_language_code(language_code):
+    normalized = str(language_code or "").strip()
+    google_code_map = {
+        "zh": "zh-CN",
+        "zh-hans": "zh-CN",
+        "zh_cn": "zh-CN",
+        "zh-cn": "zh-CN",
+        "zh-hant": "zh-TW",
+        "zh_tw": "zh-TW",
+        "zh-tw": "zh-TW",
+    }
+    return google_code_map.get(normalized.casefold(), normalized)
+
+
 def translate_text_google(text, target_language="en", source_language="auto"):
     """
-    Translate text using Google Translate via deep_translator.
+    Translate text: cache, then Google Translate (unless rate limited), then
+    OpenAI (openai_translation). NEWSNERD_TRANSLATOR picks auto|openai|google.
     Returns original text on failure.
     """
-    def _normalize_google_translate_language_code(language_code):
-        normalized = str(language_code or "").strip()
-        google_code_map = {
-            "zh": "zh-CN",
-            "zh-hans": "zh-CN",
-            "zh_cn": "zh-CN",
-            "zh-cn": "zh-CN",
-            "zh-hant": "zh-TW",
-            "zh_tw": "zh-TW",
-            "zh-tw": "zh-TW",
-        }
-        return google_code_map.get(normalized.casefold(), normalized)
-
     translation_start = time.perf_counter()
     if not text:
         return ""
@@ -1206,6 +1254,86 @@ def translate_text_google(text, target_language="en", source_language="auto"):
     if source_language == target_language:
         return text
 
+    translated_output = openai_translation.cache_get(text, source_language, target_language)
+    if translated_output is None:
+        translator_mode = openai_translation.mode()
+        if translator_mode != "openai" and not _google_translate_blocked():
+            translated_output = _translate_text_google_only(text, target_language, source_language)
+            changed = _normalize_translation_text(str(text)) != _normalize_translation_text(translated_output)
+            if changed:
+                openai_translation.cache_put(text, source_language, target_language, translated_output)
+            elif translator_mode != "google" and _google_translate_blocked():
+                translated_output = None  # Google refused; let OpenAI try
+        if translated_output is None and translator_mode != "google":
+            translated_output = openai_translation.translate_one(text, source_language, target_language)
+        if translated_output is None:
+            translated_output = str(text)
+
+    elapsed_seconds = max(0.0, time.perf_counter() - translation_start)
+    translated_flag = _normalize_translation_text(str(text or "")) != _normalize_translation_text(translated_output)
+    _record_translation_metric(
+        source_language=source_language,
+        target_language=target_language,
+        elapsed_seconds=elapsed_seconds,
+        translated=translated_flag,
+    )
+    return translated_output
+
+
+def prime_translations(texts, target_language="en", source_language="auto"):
+    """Translate many strings in one OpenAI request so later translate_text_google calls hit the cache.
+
+    Used before headline loops. Skipped when Google is working (auto mode probes
+    it with the first string) or NEWSNERD_TRANSLATOR=google; failures are ignored
+    (per-string calls still run).
+    """
+    source_language = _normalize_google_translate_language_code(source_language)
+    target_language = _normalize_google_translate_language_code(target_language)
+    translator_mode = openai_translation.mode()
+    if source_language == target_language or translator_mode == "google":
+        return
+    texts = [str(t) for t in texts if t and str(t).strip()]
+    if translator_mode == "auto" and not _google_translate_blocked():
+        if not texts:
+            return
+        # Probe Google with the first string; if it refuses, batch the rest with OpenAI.
+        translate_text_google(texts[0], target_language, source_language)
+        if not _google_translate_blocked():
+            return
+        texts = texts[1:]
+    if texts:
+        try:
+            openai_translation.translate_batch(texts, source_language, target_language)
+        except Exception as exc:
+            print(f"[Translate] OpenAI batch priming failed: {exc}")
+
+
+_DESCRIPTION_TRANSLATION_CHARS = 700
+
+
+def _trim_description_for_translation(text, max_chars=_DESCRIPTION_TRANSLATION_CHARS):
+    """Some feeds put the whole article in <description>; translate only its opening.
+
+    The full article is fetched and read separately, so the description only
+    needs to show what the article is about.
+    """
+    text = str(text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    sentence_end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "), cut.rfind("。"))
+    if sentence_end >= max_chars // 2:
+        return cut[: sentence_end + 1].strip()
+    return cut.rsplit(" ", 1)[0].strip() + "…"
+
+
+def _translate_text_google_only(text, target_language="en", source_language="auto"):
+    """
+    Translate text using Google Translate via deep_translator.
+    Returns original text on failure.
+    """
+    if not text:
+        return ""
     translated_chunks = []
     source_candidates = [source_language or "auto", "auto"]
     if target_language in {"ru", "uk"} and re.search(r"[A-Za-z]{3,}", str(text or "")):
@@ -1231,6 +1359,7 @@ def translate_text_google(text, target_language="en", source_language="auto"):
                         translated_chunk = candidate
                         break
                 except Exception as exc:
+                    _note_google_failure(exc)
                     print(
                         f"[GoogleTranslate] deep_translator failed "
                         f"(src={src}, tl={target_language}): {exc}"
@@ -1253,6 +1382,7 @@ def translate_text_google(text, target_language="en", source_language="auto"):
                     translated_chunk = candidate
                     break
             except Exception as exc:
+                _note_google_failure(exc)
                 print(
                     f"[GoogleTranslate] HTTP fallback failed "
                     f"(src={src}, tl={target_language}): {exc}"
@@ -1268,16 +1398,7 @@ def translate_text_google(text, target_language="en", source_language="auto"):
         else:
             translated_chunks.append(chunk)
 
-    translated_output = "\n".join(translated_chunks).strip()
-    elapsed_seconds = max(0.0, time.perf_counter() - translation_start)
-    translated_flag = _normalize_translation_text(str(text or "")) != _normalize_translation_text(translated_output)
-    _record_translation_metric(
-        source_language=source_language,
-        target_language=target_language,
-        elapsed_seconds=elapsed_seconds,
-        translated=translated_flag,
-    )
-    return translated_output
+    return "\n".join(translated_chunks).strip()
 
 
 def _collect_english_articles(query_list, article_counter=30, return_stats=False):
@@ -1661,22 +1782,50 @@ def _term_is_cyrillic(term):
 
 def _term_matches(term, searchable_text, searchable_tokens):
     """
-    Exact token match for most scripts, with two exceptions:
+    Token match, allowing short word endings for longer terms, with two exceptions:
     - CJK has no word spaces, so match by substring.
     - Cyrillic is heavily inflected (экономика / экономики / экономический), so
       match on a stem that drops up to the last 3 letters.
     """
     if _term_is_cjk(term):
         return term in searchable_text
+    if len(term) < 3:
+        # Acronyms (ai, eu): whole word only, never inside "said" or "main".
+        return re.search(rf"(?<![^\W_]){re.escape(term)}(?![^\W_])", searchable_text) is not None
     if _term_is_cyrillic(term) and len(term) >= 5:
         stem = term[: max(4, len(term) - 3)]
         return any(token.startswith(stem) for token in searchable_tokens)
-    return term in searchable_tokens
+    if term in searchable_tokens:
+        return True
+    if len(term) >= 5:
+        # Plurals and short endings: midterm/midterms, élection/élections, Wahl/Wahlen.
+        return any(
+            (token.startswith(term) and len(token) - len(term) <= 3)
+            or (len(token) >= 5 and term.startswith(token) and len(term) - len(token) <= 3)
+            for token in searchable_tokens
+        )
+    return False
+
+
+# Two-letter capitalized words that are ordinary English words or operators, not acronyms.
+_NOT_ACRONYMS = {
+    "OR", "AND", "NOT", "US", "IT", "IN", "ON", "AT", "TO", "DO", "NO", "SO", "BE", "WE",
+    "HE", "ME", "MY", "BY", "OF", "AS", "IS", "AN", "UP", "IF", "GO", "OK", "AM", "OH",
+}
+
+
+def _query_acronyms(query):
+    """Two-letter acronyms such as AI / IA / KI / EU / UN, which the 3-letter floor would drop."""
+    return {
+        token.lower() for token in re.findall(r"(?<![^\W_])[A-Z]{2}(?![^\W_])", str(query or ""))
+        if token not in _NOT_ACRONYMS
+    }
 
 
 def _build_query_terms(query_list):
     terms = set()
     for query in query_list:
+        terms.update(_query_acronyms(re.sub(r"(?<!\S)-\S+", " ", str(query or ""))))
         # Query expansions may contain boolean syntax and negations, e.g.
         # "(colombia OR colombian) AND (earthquake)" or "query -sports -movie".
         # Negated terms must not become positive match terms, and the boolean
@@ -1686,7 +1835,7 @@ def _build_query_terms(query_list):
         normalized_query = _normalize_text(cleaned)
         if not normalized_query:
             continue
-        for token in re.findall(_WORD_TOKEN_RE + "+", normalized_query, flags=re.UNICODE):
+        for token in re.findall(_WORD_TOKEN_RE + "+", _fold_latin_accents(normalized_query), flags=re.UNICODE):
             # CJK words are often 2 characters; other scripts keep the 3-char floor.
             if len(token) < 3 and not (len(token) >= 2 and _term_is_cjk(token)):
                 continue
@@ -1701,10 +1850,11 @@ def _build_query_terms(query_list):
 def _score_item_match(searchable_text, query_terms):
     if not query_terms:
         return 0, 0, 0
+    searchable_text = _fold_latin_accents(searchable_text)
     searchable_tokens = set(re.findall(_WORD_TOKEN_RE + "{3,}", searchable_text, flags=re.UNICODE))
-    base_score = sum(1 for term in query_terms if _term_matches(term, searchable_text, searchable_tokens))
-    high_signal_terms = {t for t in query_terms if t not in HIGH_SIGNAL_GENERIC_TERMS}
-    high_signal_score = sum(1 for term in high_signal_terms if _term_matches(term, searchable_text, searchable_tokens))
+    matched = {term for term in query_terms if _term_matches(term, searchable_text, searchable_tokens)}
+    base_score = len(matched)
+    high_signal_score = sum(1 for term in matched if term not in HIGH_SIGNAL_GENERIC_TERMS)
     latam_score = sum(1 for term in LATAM_MATCH_TERMS if term in searchable_tokens)
     return base_score, high_signal_score, latam_score
 
@@ -2386,15 +2536,29 @@ def _prepare_queries_for_source_language(query_list, target_language):
     translated_queries = []
     anchor_terms = []
 
+    # OpenAI phrases queries the way local headlines do ("Midterms", not a
+    # literal "élections intermédiaires"); Google stays the fallback.
+    headline_style = {}
+    target_is_english = str(target_language or "").strip().lower() in {"en", "english"}
+    if not target_is_english and openai_translation.mode() != "google":
+        pending = [str(q or "").strip() for q in query_list or [] if str(q or "").strip()]
+        target_code = _normalize_google_translate_language_code(target_language)
+        try:
+            headline_style = dict(zip(pending, openai_translation.translate_queries(pending, "auto", target_code)))
+        except Exception as exc:
+            print(f"[Translate] OpenAI query translation failed: {exc}")
+
     for query in query_list or []:
         query = str(query or "").strip()
         if not query:
             continue
         raw_queries.append(query)
-        if str(target_language or "").strip().lower() in {"en", "english"}:
+        if target_is_english:
             # Queries are already English; a round trip through Google only burns
             # rate limit (429s) and adds latency.
             translated = query
+        elif headline_style.get(query):
+            translated = headline_style[query]
         else:
             translated = translate_text_google(
                 query,
@@ -2458,6 +2622,9 @@ def _count_query_overlap(articles, query_terms):
         return 0
     if not query_terms:
         return len(articles)
+    # Recall is judged on real words: acronym-only hits ("KI-Aktien" for
+    # "AI regulation") must not suppress the query-based fallback.
+    query_terms = {t for t in query_terms if len(t) >= 3 or _term_is_cjk(t)} or query_terms
     count = 0
     for article in articles:
         score, _hs, _ls = _score_item_match(_article_text_for_query_match(article), query_terms)
@@ -2480,7 +2647,15 @@ def _convert_query_fallback_items_to_articles(
         recency_days_max=recency_days_max,
     )
     output = []
-    for item in recency_filtered_items[: max(1, int(article_counter or 30))]:
+    selected_items = recency_filtered_items[: max(1, int(article_counter or 30))]
+    if source_language_code != "en":
+        prime_translations(
+            [str(item.get("title_original") or "").strip() for item in selected_items]
+            + [_trim_description_for_translation(item.get("description_original")) for item in selected_items],
+            target_language="en",
+            source_language=source_language_code,
+        )
+    for item in selected_items:
         title_original = str(item.get("title_original") or "").strip()
         description_original = str(item.get("description_original") or "").strip()
         url = str(item.get("url") or "").strip()
@@ -2494,7 +2669,7 @@ def _convert_query_fallback_items_to_articles(
                 source_language=source_language_code,
             )
             description_en = translate_text_google(
-                description_original,
+                _trim_description_for_translation(description_original),
                 target_language="en",
                 source_language=source_language_code,
             )
@@ -2837,6 +3012,24 @@ def _collect_translated_rss_articles(
         reverse=True
     )
 
+    if source_language_code != "en":
+        # The loop below keeps the first article_counter unique items; translate those in one batch.
+        to_prime, prime_keys = [], set()
+        for item, _score, _hs, _ls in filtered_items:
+            key = (item.get("title_original", ""), item.get("url", ""))
+            if key in prime_keys:
+                continue
+            prime_keys.add(key)
+            to_prime.append(item)
+            if len(to_prime) >= article_counter:
+                break
+        prime_translations(
+            [item.get("title_original", "") for item in to_prime]
+            + [_trim_description_for_translation(item.get("description_original", "")) for item in to_prime],
+            target_language="en",
+            source_language=source_language_code,
+        )
+
     seen_keys = set()
     output = []
     for item, _score, _hs, _ls in filtered_items:
@@ -2854,7 +3047,9 @@ def _collect_translated_rss_articles(
                 title_original, target_language="en", source_language=source_language_code
             )
             description_en = translate_text_google(
-                description_original, target_language="en", source_language=source_language_code
+                _trim_description_for_translation(description_original),
+                target_language="en",
+                source_language=source_language_code,
             )
 
         thumbnail_url = str(item.get("thumbnail_url") or item.get("image_url") or item.get("resolved_thumbnail_url") or "").strip()

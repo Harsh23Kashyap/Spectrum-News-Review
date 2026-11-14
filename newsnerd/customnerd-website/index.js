@@ -3472,6 +3472,7 @@ function cssEscape(value) {
 function renderSourceGroup(source, group) {
     const first = group[0]?.citation;
     const trust = trustBadgeFor(first);
+    const gn = groundNewsRating(first);
     const articles = group.map((g) => {
         const c = g.citation;
         const date = c.date ? formatRelativeDate(c.date) : '';
@@ -3482,7 +3483,9 @@ function renderSourceGroup(source, group) {
         const refNum = c._refNum || g.refNumber || '';
         const groupTag = c._refGroup || 'main';
         const poolLabel = groupTag === 'google' ? 'Google News supplemental' : 'NewsNerd';
-        const analysisUrl = `reference.html?ref=${encodeURIComponent(String(Number(refNum) - 1))}&group=${encodeURIComponent(groupTag)}`;
+        // Include this answer's snapshot id (PR #9): without &result= the
+        // reference page fails closed with "snapshot unavailable".
+        const analysisUrl = `reference.html?ref=${encodeURIComponent(String(Number(refNum) - 1))}&group=${encodeURIComponent(groupTag)}${referenceResultId ? `&result=${encodeURIComponent(referenceResultId)}` : ''}`;
         const access = String(c.content_access || '').toLowerCase();
         const depth = access === 'full_text' ? 'Article text fetched' : access === 'headline_lead_only' ? 'Headline + lead only' : 'Reading depth unknown';
         return `
@@ -3537,12 +3540,14 @@ function renderSourceGroup(source, group) {
                                 : '';
                             return `<span class="nn-doc-source-group-refs" data-refs-total="${refs.length}">${chipsHtml}${hiddenHtml}${overflowBtn}</span>`;
                         })()}
-                        <span class="nn-doc-source-tier nn-doc-source-tier--${trust.modifier}" aria-label="Source factuality rating: ${trust.aria}">${escapeHtml(tierLabel)} factuality</span>
+                        ${gn
+                            ? `<span class="nn-doc-source-tier nn-doc-source-tier--${gn.modifier} nn-gn-rating" aria-label="${escapeHtml(gn.label)}">${escapeHtml(gn.label)}</span>`
+                            : `<span class="nn-doc-source-tier nn-doc-source-tier--${trust.modifier}" aria-label="Source factuality rating: ${trust.aria}">${escapeHtml(tierLabel)} factuality</span>`}
                         <span class="nn-doc-source-group-count">${count} ${count === 1 ? 'article' : 'articles'}</span>
                     </span>
                 </span>
             </button>
-            <div class="nn-doc-source-group-body">${articles}</div>
+            <div class="nn-doc-source-group-body">${groundNewsCreditLink(gn)}${articles}</div>
         </div>`;
 }
 
@@ -3571,12 +3576,15 @@ function renderSourceCard(citation, refNumber) {
     const url = citation.url || citation.resolved_source_url || citation.source_url || '#';
     const date = citation.date || '';
     const trust = trustBadgeFor(citation);
+    const gn = groundNewsRating(citation);
     return `
         <button type="button" class="nn-doc-source" data-ref="${refNumber}">
             <span class="nn-doc-source-body">
                 <span class="nn-doc-source-head">
                     <span class="nn-doc-source-title">${escapeHtml(source)}</span>
-                    <span class="nn-doc-source-tier nn-doc-source-tier--${trust.modifier}" aria-label="${trust.aria}">${escapeHtml(trust.tier)}</span>
+                    ${gn
+                        ? `<span class="nn-doc-source-tier nn-doc-source-tier--${gn.modifier} nn-gn-rating">${escapeHtml(gn.label)}</span>`
+                        : `<span class="nn-doc-source-tier nn-doc-source-tier--${trust.modifier}" aria-label="${trust.aria}">${escapeHtml(trust.tier)}</span>`}
                 </span>
                 <span class="nn-doc-source-meta">${escapeHtml(title)}</span>
                 <span class="nn-doc-source-foot">
@@ -3587,6 +3595,36 @@ function renderSourceCard(citation, refNumber) {
             <span class="nn-doc-source-link-hidden" hidden>${escapeHtml(url)}</span>
         </button>
     `;
+}
+
+// Ground News publishes an outlet-level factuality rating. Show it with credit
+// and a link to that outlet's Ground News page; outlets it does not rate keep
+// the existing label ("Unknown factuality"). Bias is intentionally not shown.
+const GROUND_NEWS_RATINGS = {
+    'very high': 'very-high',
+    'high': 'high',
+    'mixed': 'mixed',
+    'low': 'mixed',
+    'very low': 'mixed',
+};
+
+function groundNewsRating(citation) {
+    const gn = citation && typeof citation._groundnews === 'object' ? citation._groundnews : null;
+    if (!gn) return null;
+    const rating = String(gn.factuality || '').trim();
+    const modifier = GROUND_NEWS_RATINGS[rating.toLowerCase()];
+    if (!modifier) return null; // "Unknown", "Not Detected", empty
+    let url = '';
+    try {
+        const parsed = new URL(String(gn.source_url || ''));
+        if (parsed.protocol === 'https:' && /(^|\.)ground\.news$/i.test(parsed.hostname)) url = parsed.href;
+    } catch (_) { /* no credit link */ }
+    return { rating, modifier, url, label: `ground.news factuality rating: ${rating}` };
+}
+
+function groundNewsCreditLink(gn) {
+    if (!gn || !gn.url) return '';
+    return `<a class="nn-gn-credit" href="${escapeHtml(gn.url)}" target="_blank" rel="noopener noreferrer">Rating source: ground.news ↗</a>`;
 }
 
 function trustBadgeFor(citation) {
@@ -3631,13 +3669,18 @@ function buildEvidenceCards(citations) {
         const source = c.source || c.journal || 'Source';
         const date = c.date ? formatRelativeDate(c.date) : '';
         const trust = trustBadgeFor(c);
+        const gn = groundNewsRating(c);
         const url = c.url || c.resolved_source_url || c.source_url || '#';
         const snippet = truncateSnippet(c.snippet || c.summary || c.description || c.title_original || c.title || '', 180);
         return `
             <article class="nn-doc-evidence-card">
                 <header class="nn-doc-evidence-card-head">
                     <span class="nn-doc-evidence-card-source">${escapeHtml(source)}</span>
-                    <span class="nn-doc-source-tier nn-doc-source-tier--${trust.modifier}">${escapeHtml(trust.tier)}</span>
+                    ${gn
+                        ? (gn.url
+                            ? `<a class="nn-doc-source-tier nn-doc-source-tier--${gn.modifier} nn-gn-rating" href="${escapeHtml(gn.url)}" target="_blank" rel="noopener noreferrer" title="Rating from ground.news">${escapeHtml(gn.label)}</a>`
+                            : `<span class="nn-doc-source-tier nn-doc-source-tier--${gn.modifier} nn-gn-rating">${escapeHtml(gn.label)}</span>`)
+                        : `<span class="nn-doc-source-tier nn-doc-source-tier--${trust.modifier}">${escapeHtml(trust.tier)}</span>`}
                 </header>
                 <h4 class="nn-doc-evidence-card-title">
                     <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(title)}</a>

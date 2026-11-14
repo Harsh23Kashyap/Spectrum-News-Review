@@ -1023,14 +1023,41 @@ def _build_adaptive_query_variants(user_query, generated_queries):
     return _dedupe_query_list(variants, max_items=max_queries)
 
 
+def _fold_latin_accents(text):
+    """élections -> elections; other scripts unchanged (same as user_search_apis)."""
+    out = []
+    for ch in unicodedata.normalize("NFD", str(text or "")):
+        if unicodedata.combining(ch) and out and "a" <= out[-1].lower() <= "z":
+            continue
+        out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out))
+
+
 def _score_article_fast(article, query_terms, exact_phrase):
-    title = str((article or {}).get("title_original") or (article or {}).get("title") or "").lower()
-    snippet = str((article or {}).get("description_original") or (article or {}).get("description") or "").lower()
+    # Match the original headline and its English translation: query terms come
+    # from the (usually English) user query, so "elections" must be able to hit
+    # the translated title of "Résultats des élections".
+    article = article or {}
+    title = " ".join(dict.fromkeys(
+        str(article.get(key) or "") for key in ("title_original", "title")
+    ))
+    snippet = " ".join(dict.fromkeys(
+        str(article.get(key) or "") for key in ("description_original", "description")
+    ))
+    title = _fold_latin_accents(title.lower())
+    snippet = _fold_latin_accents(snippet.lower())
+    query_terms = [_fold_latin_accents(term) for term in query_terms]
+    exact_phrase = _fold_latin_accents(exact_phrase)
     score = 0
+    def _contains(term, text):
+        if len(term) < 3 and term.isascii():
+            return re.search(rf"(?<![^\W_]){re.escape(term)}(?![^\W_])", text) is not None
+        return term in text
+
     for term in query_terms:
-        if term in title:
+        if _contains(term, title):
             score += 3
-        elif term in snippet:
+        elif _contains(term, snippet):
             score += 1
     if exact_phrase and exact_phrase in f"{title} {snippet}":
         score += 4
@@ -1148,6 +1175,12 @@ def _fast_prefilter_articles(articles, user_query, adaptive_plan):
         if (len(token) >= 3 or (len(token) >= 2 and not token.isascii()))
         and token not in ADAPTIVE_QUERY_STOPWORDS
     ]
+    # Keep two-letter acronyms (AI, EU, UN) that the length floor drops.
+    try:
+        from user_search_apis import _query_acronyms
+        query_terms += sorted(_query_acronyms(user_query) - set(query_terms))
+    except ImportError:
+        pass
     # Cyrillic is heavily inflected; match on a stem (substring) rather than the full word.
     query_terms = [
         t[: max(4, len(t) - 3)] if len(t) >= 5 and all("Ѐ" <= ch <= "ӿ" for ch in t) else t

@@ -1140,6 +1140,9 @@ def _build_reference_article(article: Dict[str, Any]) -> Dict[str, Any]:
         'image_url': article.get('image_url') or article.get('thumbnail_url', ''),
         'resolved_thumbnail_url': article.get('resolved_thumbnail_url') or article.get('thumbnail_url') or article.get('image_url') or '',
         'resolved_source_url': resolved_source_url or url,
+        # Ground News outlet rating attached at collection time; dropping it here
+        # meant no citation ever carried a rating to the page.
+        '_groundnews': article.get('_groundnews'),
     }
 
 
@@ -2755,15 +2758,30 @@ def print_referenced_articles(final_output, json_data):
         )
 
     # Pre-normalize article fields
+    # The synthesis may cite the English title or the original-language one
+    # ("Les marchés chutent…"), so match against both.
     pool = [{
         "article": a,
-        "title_norm": normalize_title(a.get("title") or a.get("title_original") or ""),
+        "title_norms": [
+            t for t in dict.fromkeys(
+                normalize_title(a.get(key) or "") for key in ("title", "title_original")
+            ) if t
+        ],
         "doi_norm": (a.get("doi", "") or "").lower().strip(),
     } for a in json_data]
 
     def extract_title_and_doi(ref: str):
         doi_match = re.search(r"\b10\.\d{4,9}/\S+\b", ref, flags=re.I)
         doi_found = (doi_match.group(0).rstrip('.,);').lower() if doi_match else "")
+        # '[1] "Title", Outlet, date': take the whole quoted title, even when it
+        # contains quotes itself ('"Black hole": analysis of…').
+        q = re.match(r'\s*\[\d+\]\s*["“](.+)["”]\s*,[^"“”]*$', ref)
+        if q:
+            return q.group(1).strip(), doi_found
+        # '[1] Title, Outlet, 2026-11-05' (title unquoted, maybe starting with a quote).
+        q = re.match(r'\s*\[\d+\]\s*(.+?),\s*[^,]+,\s*\d{4}-\d{2}-\d{2}\s*$', ref)
+        if q:
+            return q.group(1).strip().strip('"“”').strip(), doi_found
         q = re.search(r'["“]([^"”]+)["”]', ref)
         if q:
             return q.group(1).strip(), doi_found
@@ -2792,10 +2810,7 @@ def print_referenced_articles(final_output, json_data):
 
         # Title-based matching
         if not found and norm_ref_title:
-            for item in pool:
-                t = item["title_norm"]
-                if not t:
-                    continue
+            for item, t in ((item, t) for item in pool for t in item["title_norms"]):
                 if norm_ref_title.lower() == t.lower():
                     found = item["article"]
                     best = 100.0
