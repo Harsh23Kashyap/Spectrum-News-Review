@@ -815,6 +815,16 @@ function normalizePdfSectionText(value) {
         .replace(/&gt;/gi, '>')
         .replace(/&#39;/gi, "'")
         .replace(/&quot;/gi, '"')
+        // jsPDF's built-in Helvetica cannot measure curly punctuation well
+        // (odd gaps around "Trump’s"); use the plain equivalents.
+        .replace(/[\u2018\u2019\u201A\u2032]/g, "'")
+        .replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+        .replace(/[\u2013\u2014]/g, '-')
+        .replace(/\u2026/g, '...')
+        // The PDF has its own section titles: drop "### Synthesis in English"
+        // and keep other markdown headings as plain text.
+        .replace(/^#{1,6}\s*Synthesis in [^\n]*\n?/im, '')
+        .replace(/^#{1,6}\s+/gm, '')
         .trim();
 }
 
@@ -823,7 +833,7 @@ const generatePDF = () => {
         if (typeof window.jspdf === 'undefined') {
             console.error('jsPDF library not loaded');
             alert('PDF generation library not loaded. Please refresh the page and try again.');
-            return;
+            return false;
         }
 
         const { jsPDF } = window.jspdf;
@@ -1155,7 +1165,9 @@ const generatePDF = () => {
                     doc.setFont('helvetica', 'bold');
                     doc.setFontSize(fontSize);
                     doc.setTextColor(...C_ACCENT);
-                    doc.text('▸', bulletX, y);
+                    // A drawn dot: '▸' is not in the built-in font and printed as '%'.
+                    doc.setFillColor(...C_ACCENT);
+                    doc.circle(bulletX + 2, y - fontSize * 0.32, 1.6, 'F');
                 }
                 let rx = textX;
                 lineRuns.forEach((r) => {
@@ -1446,10 +1458,12 @@ const generatePDF = () => {
             creator: String(siteName),
         });
         doc.save(filename);
+        return true;
 
     } catch (error) {
         console.error('Error generating PDF:', error);
         alert('Error generating PDF. Please try again.');
+        return false;
     }
 };
 
@@ -5273,7 +5287,7 @@ document.getElementById('generate-pdf-button').addEventListener('click', async(e
         // deliberately short-lived (1.6s) so it can be replaced by
         // "Downloaded" once generation completes.
         flashExportToast('Preparing your PDF…');
-        generatePDF();
+        if (!generatePDF()) throw new Error('PDF was not generated');
         // If the watchdog already fired, don't overwrite its state.
         if (!timedOut) {
             clearTimeout(watchdog);
