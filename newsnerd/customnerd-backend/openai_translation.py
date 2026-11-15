@@ -57,12 +57,12 @@ def language_name(code):
     return LANGUAGE_NAMES.get(code, code)
 
 
-def _key(text, source, target):
-    return (str(source or "auto").lower(), str(target or "en").lower(), text)
+def _key(text, source, target, selected_model=None):
+    return (selected_model or model(), str(source or "auto").lower(), str(target or "en").lower(), text)
 
 
-def cache_get(text, source, target, count=True):
-    k = _key(text, source, target)
+def cache_get(text, source, target, count=True, *, selected_model=None):
+    k = _key(text, source, target, selected_model)
     with _cache_lock:
         if k in _cache:
             _cache.move_to_end(k)
@@ -73,12 +73,13 @@ def cache_get(text, source, target, count=True):
     return None
 
 
-def cache_put(text, source, target, translated):
+def cache_put(text, source, target, translated, *, selected_model=None):
     if not translated:
         return
+    k = _key(text, source, target, selected_model)
     with _cache_lock:
-        _cache[_key(text, source, target)] = translated
-        _cache.move_to_end(_key(text, source, target))
+        _cache[k] = translated
+        _cache.move_to_end(k)
         while len(_cache) > MAX_CACHE:
             _cache.popitem(last=False)
 
@@ -122,12 +123,13 @@ def _instructions(source, target):
             "If a string is already in the target language, return it unchanged.")
 
 
-def translate_one(text, source="auto", target="en"):
+def translate_one(text, source="auto", target="en", *, _selected_model=None):
     """Translate one string; None on failure."""
+    selected_model = _selected_model or model()
     text = str(text or "")
     if not text.strip():
         return text
-    cached = cache_get(text, source, target)
+    cached = cache_get(text, source, target, selected_model=selected_model)
     if cached is not None:
         return cached
     client = _client()
@@ -136,7 +138,7 @@ def translate_one(text, source="auto", target="en"):
         return None
     try:
         resp = client.chat.completions.create(
-            model=model(),
+            model=selected_model,
             messages=[{"role": "system", "content": _instructions(source, target) + " Reply with the translation only."},
                       {"role": "user", "content": text}],
         )
@@ -149,7 +151,7 @@ def translate_one(text, source="auto", target="en"):
     if not out:
         _fail()
         return None
-    cache_put(text, source, target, out)
+    cache_put(text, source, target, out, selected_model=selected_model)
     return out
 
 
@@ -162,14 +164,15 @@ def _query_instructions(source, target):
             "short; do not explain.")
 
 
-def _translate_chunk(texts, source, target, instructions=None):
+def _translate_chunk(texts, source, target, instructions=None, *, selected_model=None):
+    selected_model = selected_model or model()
     client = _client()
     if client is None:
         return None
     payload = json.dumps({"items": texts}, ensure_ascii=False)
     try:
         resp = client.chat.completions.create(
-            model=model(),
+            model=selected_model,
             response_format={"type": "json_object"},
             messages=[{"role": "system", "content": (instructions or _instructions(source, target)) +
                        ' You receive JSON {"items": [...]}. Reply with JSON {"translations": [...]} containing '
@@ -190,6 +193,8 @@ def _translate_chunk(texts, source, target, instructions=None):
 
 def translate_batch(texts, source="auto", target="en"):
     """Translate many strings with few requests; returns a list (None where it failed)."""
+    # Capture once: an in-flight settings change must not relabel cached output.
+    selected_model = model()
     texts = [str(t or "") for t in texts]
     results = [None] * len(texts)
     todo = []
@@ -197,7 +202,7 @@ def translate_batch(texts, source="auto", target="en"):
         if not t.strip():
             results[i] = t
             continue
-        cached = cache_get(t, source, target)
+        cached = cache_get(t, source, target, selected_model=selected_model)
         if cached is not None:
             results[i] = cached
         else:
@@ -212,14 +217,14 @@ def translate_batch(texts, source="auto", target="en"):
     if chunk:
         chunks.append(chunk)
     for c in chunks:
-        out = _translate_chunk(c, source, target)
+        out = _translate_chunk(c, source, target, selected_model=selected_model)
         if out is None:  # one bad batch must not lose every string: retry singly
-            out = [translate_one(t, source, target) for t in c]
+            out = [translate_one(t, source, target, _selected_model=selected_model) for t in c]
         for original, translated in zip(c, out):
             if translated:
-                cache_put(original, source, target, translated)
+                cache_put(original, source, target, translated, selected_model=selected_model)
     for i in todo:
-        results[i] = cache_get(texts[i], source, target, count=False) if texts[i].strip() else texts[i]
+        results[i] = cache_get(texts[i], source, target, count=False, selected_model=selected_model) if texts[i].strip() else texts[i]
         if results[i] is None:
             _fail()
     return results
@@ -227,17 +232,18 @@ def translate_batch(texts, source="auto", target="en"):
 
 def translate_queries(queries, source="auto", target="en"):
     """Search queries phrased the way target-language headlines would; list (None where it failed)."""
+    selected_model = model()
     queries = [str(q or "").strip() for q in queries]
     tag = f"query:{target}"
-    out = [cache_get(q, source, tag) if q else q for q in queries]
+    out = [cache_get(q, source, tag, selected_model=selected_model) if q else q for q in queries]
     todo = list(dict.fromkeys(q for q, o in zip(queries, out) if q and o is None))
     if todo:
-        translated = _translate_chunk(todo, source, target, _query_instructions(source, target))
+        translated = _translate_chunk(todo, source, target, _query_instructions(source, target), selected_model=selected_model)
         if translated is None:
             _fail()
         else:
             for q, t in zip(todo, translated):
                 if t:
-                    cache_put(q, source, tag, t)
-            out = [cache_get(q, source, tag, count=False) if q else q for q in queries]
+                    cache_put(q, source, tag, t, selected_model=selected_model)
+            out = [cache_get(q, source, tag, count=False, selected_model=selected_model) if q else q for q in queries]
     return out
