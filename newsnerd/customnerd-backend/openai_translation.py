@@ -122,6 +122,19 @@ def _instructions(source, target):
             "If a string is already in the target language, return it unchanged.")
 
 
+# This is a structural check, not proof of a faithful translation. Preserve the
+# exact ordered citation markers and ordinary HTTP(S) link tokens. Markdown link
+# labels may be translated; their destinations may not. Rejecting a translated
+# batch item returns None for that item without retrying the same paid request.
+_CITATIONS = re.compile(r"\[\d+(?:\s*[,;\-–]\s*\d+)*\]")
+_URLS = re.compile(r"""https?://[^\s<>\[\]()"']+""")
+
+
+def _preserves_references(original, translated):
+    return (_CITATIONS.findall(original) == _CITATIONS.findall(translated)
+            and _URLS.findall(original) == _URLS.findall(translated))
+
+
 def translate_one(text, source="auto", target="en"):
     """Translate one string; None on failure."""
     text = str(text or "")
@@ -146,7 +159,7 @@ def translate_one(text, source="auto", target="en"):
         logging.warning("[openai_translation] single translation failed: %s", str(exc)[:200])
         _fail()
         return None
-    if not out:
+    if not out or not _preserves_references(text, out):
         _fail()
         return None
     cache_put(text, source, target, out)
@@ -185,7 +198,13 @@ def _translate_chunk(texts, source, target, instructions=None):
     if not isinstance(out, list) or len(out) != len(texts) or not all(isinstance(x, str) for x in out):
         logging.warning("[openai_translation] batch reply had %s items for %d inputs", len(out) if isinstance(out, list) else "?", len(texts))
         return None
-    return [x.strip() for x in out]
+    stripped = [x.strip() for x in out]
+    if instructions is None:
+        # A malformed JSON batch still uses the existing single-item fallback.
+        # A structurally valid batch with changed references must not buy retries.
+        return [value if _preserves_references(original, value) else None
+                for original, value in zip(texts, stripped)]
+    return stripped
 
 
 def translate_batch(texts, source="auto", target="en"):
