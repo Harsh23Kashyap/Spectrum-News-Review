@@ -216,15 +216,17 @@ def translate_batch(texts, source="auto", target="en"):
         chunk.append(t); size += len(t)
     if chunk:
         chunks.append(chunk)
+    completed = {}
     for c in chunks:
         out = _translate_chunk(c, source, target, selected_model=selected_model)
         if out is None:  # one bad batch must not lose every string: retry singly
             out = [translate_one(t, source, target, _selected_model=selected_model) for t in c]
         for original, translated in zip(c, out):
+            completed[original] = translated or None
             if translated:
                 cache_put(original, source, target, translated, selected_model=selected_model)
     for i in todo:
-        results[i] = cache_get(texts[i], source, target, count=False, selected_model=selected_model) if texts[i].strip() else texts[i]
+        results[i] = completed.get(texts[i]) if texts[i].strip() else texts[i]
         if results[i] is None:
             _fail()
     return results
@@ -242,8 +244,11 @@ def translate_queries(queries, source="auto", target="en"):
         if translated is None:
             _fail()
         else:
+            completed = {}
             for q, t in zip(todo, translated):
+                completed[q] = t or None
                 if t:
                     cache_put(q, source, tag, t, selected_model=selected_model)
-            out = [cache_get(q, source, tag, count=False, selected_model=selected_model) if q else q for q in queries]
+            out = [completed.get(q) if q in completed else previous
+                   for q, previous in zip(queries, out)]
     return out
