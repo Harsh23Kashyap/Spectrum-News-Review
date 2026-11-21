@@ -996,11 +996,17 @@ def concurrent_organize_database_articles(articles, user_query, return_timing=Fa
     error_count = 0
 
     with ThreadPoolExecutor(max_workers=8) as executor:
-        futures = [
-            executor.submit(organize_database_articles, article, user_query, return_timing)
-            for article in articles
-        ]
+        futures = {
+            executor.submit(organize_database_articles, article, user_query, return_timing): position
+            for position, article in enumerate(articles)
+        }
+        # as_completed yields in completion order, which shuffles articles by
+        # fetch/LLM latency. Downstream reference numbering ([1], [2], ...)
+        # follows this list, so the shuffle made citation order unstable
+        # across identical runs. Reassemble in input order.
+        ordered_articles = [None] * len(futures)
         for future in as_completed(futures):
+            position = futures[future]
             try:
                 result = future.result()
                 if return_timing:
@@ -1011,10 +1017,11 @@ def concurrent_organize_database_articles(articles, user_query, return_timing=Fa
                         substep_totals[step_name] += float((organize_timing or {}).get(step_name, 0.0) or 0.0)
                 else:
                     article = result
-                all_articles.append(article)
+                ordered_articles[position] = article
             except Exception as e:
                 error_count += 1
                 print(f"Error processing article: {str(e)}")
+        all_articles = [article for article in ordered_articles if article is not None]
 
     if not return_timing:
         return all_articles
