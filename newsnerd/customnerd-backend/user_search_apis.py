@@ -733,6 +733,32 @@ def _normalize_text(value):
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _fold_latin_diacritics(value):
+    """Fold Latin-script diacritics so unaccented queries match accented text.
+
+    NewsNerd users usually type place names without accents ("Bogota",
+    "Sao Paulo", "Zurich"), while Spanish/Portuguese/French/German feeds write
+    them with accents ("Bogotá", "São Paulo", "Zürich"). Without folding both
+    sides, the relevance score misses those articles entirely.
+
+    Works per character: a combining mark is dropped only when its base
+    letter is ASCII Latin, so Indic vowel signs and other scripts'
+    combining characters are preserved and CJK/Cyrillic/Arabic text passes
+    through unchanged. Python's \\w does not match combining marks, so this
+    must run on text BEFORE tokenizing, not on the tokens.
+    """
+    text = str(value or "")
+    if not text:
+        return text
+    decomposed = unicodedata.normalize("NFKD", text)
+    out = []
+    for ch in decomposed:
+        if unicodedata.combining(ch) and out and ord(out[-1][-1]) < 128:
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _normalize_recency_days(recency_days, default_days=DEFAULT_QUERY_RECENCY_DAYS):
     try:
         value = int(str(recency_days).strip())
@@ -785,6 +811,14 @@ def _parse_article_datetime(published_at):
     except Exception:
         pass
 
+    # Common non-RFC822 feed formats that otherwise parse as None and get the
+    # article dropped as undated, e.g. "November 21, 2026" or "2026/11/21".
+    for fmt in ("%B %d, %Y", "%d %B %Y", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"):
+        try:
+            candidates.append(datetime.strptime(text, fmt))
+        except Exception:
+            pass
+
     for candidate in candidates:
         if candidate is None:
             continue
@@ -794,11 +828,20 @@ def _parse_article_datetime(published_at):
     return None
 
 
+# Feeds with a broken clock sometimes stamp articles days or years in the
+# future; max(0, ...) then counts them as brand new and they pass every
+# recency window. Anything beyond this skew allowance is treated as an
+# unparseable date instead. 24h covers every real timezone offset (max +14h).
+_FUTURE_DATE_SKEW_SECONDS = 86400
+
+
 def _article_age_days(published_at, reference_dt=None):
     dt = _parse_article_datetime(published_at)
     if dt is None:
         return None
     reference_dt = reference_dt or datetime.now(timezone.utc)
+    if (dt - reference_dt).total_seconds() > _FUTURE_DATE_SKEW_SECONDS:
+        return None
     delta_seconds = max(0.0, (reference_dt - dt).total_seconds())
     return int(delta_seconds // 86400)
 
@@ -1683,7 +1726,7 @@ def _build_query_terms(query_list):
         # operators themselves carry no relevance signal.
         cleaned = re.sub(r"(?<!\S)-\S+", " ", str(query or ""))
         cleaned = cleaned.replace("(", " ").replace(")", " ")
-        normalized_query = _normalize_text(cleaned)
+        normalized_query = _fold_latin_diacritics(_normalize_text(cleaned))
         if not normalized_query:
             continue
         for token in re.findall(_WORD_TOKEN_RE + "+", normalized_query, flags=re.UNICODE):
@@ -1701,10 +1744,11 @@ def _build_query_terms(query_list):
 def _score_item_match(searchable_text, query_terms):
     if not query_terms:
         return 0, 0, 0
-    searchable_tokens = set(re.findall(_WORD_TOKEN_RE + "{3,}", searchable_text, flags=re.UNICODE))
-    base_score = sum(1 for term in query_terms if _term_matches(term, searchable_text, searchable_tokens))
+    folded_text = _fold_latin_diacritics(searchable_text)
+    searchable_tokens = set(re.findall(_WORD_TOKEN_RE + "{3,}", folded_text, flags=re.UNICODE))
+    base_score = sum(1 for term in query_terms if _term_matches(term, folded_text, searchable_tokens))
     high_signal_terms = {t for t in query_terms if t not in HIGH_SIGNAL_GENERIC_TERMS}
-    high_signal_score = sum(1 for term in high_signal_terms if _term_matches(term, searchable_text, searchable_tokens))
+    high_signal_score = sum(1 for term in high_signal_terms if _term_matches(term, folded_text, searchable_tokens))
     latam_score = sum(1 for term in LATAM_MATCH_TERMS if term in searchable_tokens)
     return base_score, high_signal_score, latam_score
 
