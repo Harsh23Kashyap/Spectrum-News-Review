@@ -306,7 +306,17 @@ def _topic_matches(item, terms, anchors=()):
         return True
     text = ((item.get("title_original") or "") + " " + (item.get("description_original") or "")).lower()
     if anchors:
-        return any(a in text for a in anchors)
+        # Word-boundary match: a short anchor like "us" (from "US") must not substring-match
+        # "business"/"Russia"/"status", which used to let almost every feed item through the gate.
+        # Boundaries apply only at word-char edges so anchors like "c++" still match literally.
+        def _anchor_hit(a):
+            pat = re.escape(a)
+            if a[0].isalnum():
+                pat = r"\b" + pat
+            if a[-1].isalnum():
+                pat = pat + r"\b"
+            return re.search(pat, text) is not None
+        return any(_anchor_hit(a) for a in anchors)
     return sum(1 for t in terms if t in text) >= min(2, len(terms))
 
 

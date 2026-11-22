@@ -1,6 +1,6 @@
 """Extra free news sources, fetched in parallel. Each returns [{title,url,source,published,summary}]. Failures are skipped, never fatal."""
 import re, json, urllib.parse, urllib.request, xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 
 UA = {"User-Agent": "Mozilla/5.0 newsnerd"}
 BBC = {"world": "world", "business": "business", "technology": "technology", "science": "science_and_environment",
@@ -74,7 +74,8 @@ def bing_news(query, **kw):
 
 def fetch_all(query, feeds, days=14, newsapi_key=None, timeout=20, heavy=True):
     jobs = {}
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    ex = ThreadPoolExecutor(max_workers=8)
+    try:
         for f in feeds:
             jobs[ex.submit(bbc_feed, f)] = "bbc:" + f
             jobs[ex.submit(guardian_feed, f)] = "guardian:" + f
@@ -84,9 +85,18 @@ def fetch_all(query, feeds, days=14, newsapi_key=None, timeout=20, heavy=True):
         jobs[ex.submit(lambda: search_providers.search_all(sys.modules[__name__], query, days, only=None if heavy else ("brave", "bing", "gnews"))[0])] = "topic-search"
         if newsapi_key: jobs[ex.submit(newsapi, query, newsapi_key)] = "newsapi"
         got, errs = [], {}
-        for fu in as_completed(jobs, timeout=timeout):
-            try: got += fu.result()
-            except Exception as e: errs[jobs[fu]] = type(e).__name__
+        try:
+            for fu in as_completed(jobs, timeout=timeout):
+                try: got += fu.result()
+                except Exception as e: errs[jobs[fu]] = type(e).__name__
+        except FuturesTimeout:
+            # One slow feed must not sink the whole sweep: keep whatever finished and mark the rest timed out.
+            for fu, name in jobs.items():
+                if not fu.done():
+                    fu.cancel()
+                    errs[name] = "TimeoutError"
+    finally:
+        ex.shutdown(wait=False)  # stragglers finish (or hit their own socket timeout) in the background
     return dedupe(got), errs
 
 def dedupe(items):
