@@ -46,6 +46,16 @@ def augment(question, articles, llm=None, newsapi_key=None):
         new = [dict(a, agentic_source=True) for a in extra if a.get("url", "").split("?")[0].lower() not in have]
         if r["mode"] != "heavy":
             new = new[:3]  # light: a few extra articles, not a wide sweep
+        # Live data legs: a weather or sports question gets current data (forecast, scoreboard).
+        # Appended after the relevance gates and the light-mode cap - the live item IS the answer,
+        # not filler to be filtered or cut.
+        if r["category"] in ("weather", "sports", "f1"):
+            try:
+                import live_sources
+                new += [dict(a, agentic_source=True) for a in live_sources.collect_live_items(question)
+                        if a.get("url", "").split("?")[0].lower() not in have]
+            except Exception:
+                pass
         merged = outlet_cap(list(articles) + new, max(prof["diversity"] * 4, 6))
         report = dict(used=True, category=r["category"], mode=r["mode"], added=len(new), total=len(merged), errors=errs, rejected=(rejected + base_rejected)[:20], providers=errs)
         return merged, report

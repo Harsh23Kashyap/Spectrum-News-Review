@@ -343,5 +343,14 @@ def collect_free_items(queries, extract_fn, recency_days=7, max_queries=3):
         g = gdelt(queries[0], recency_days or 7)
         counts["gdelt"] = len(g)
         items.extend(g)
+    # Live data legs (weather, sports scores) answer the question with data, not more articles.
+    try:
+        import live_sources
+        live = live_sources.collect_live_items(queries[0])
+        if live:
+            counts["live"] = len(live)
+            items.extend(live)
+    except Exception:
+        pass
     stats["counts"] = counts
     return items, stats

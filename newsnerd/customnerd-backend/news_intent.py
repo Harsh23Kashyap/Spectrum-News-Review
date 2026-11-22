@@ -8,7 +8,7 @@ CATEGORIES = {
     "conflict": r"\b(war|strike|missile|troops|attack|invasion|military|killed|bomb|hostage)\w*\b",
     "sports": r"\b(match|league|cup|tournament|goal|score|coach|season|playoff|olympic|cricket|nba|nfl|fifa|tennis|wicket)\w*\b",
     "f1": r"\b(f1|formula 1|formula one|grand prix|verstappen|hamilton|ferrari|mclaren|pole position|qualifying)\w*\b",
-    "weather": r"\b(weather|storm|hurricane|typhoon|cyclone|flood|heatwave|forecast|earthquake|wildfire|tornado)\w*\b",
+    "weather": r"\b(weather|storm|hurricane|typhoon|cyclone|flood|heatwave|forecast|earthquake|wildfire|tornado|rain|raining|rainfall|snow|snowing|temperature|sunny|cloudy|humidity|monsoon)\w*\b",
     "business": r"\b(stock|market|earnings|inflation|gdp|merger|ipo|bank|interest rate|shares|economy)\w*\b",
     "tech": r"\b(ai|openai|google|apple|microsoft|chip|startup|software|cyber|launch|iphone|nvidia)\w*\b",
     "celebrity": r"\b(celebrity|actor|actress|singer|married|divorce|dating|red carpet|royal|influencer)\w*\b",
