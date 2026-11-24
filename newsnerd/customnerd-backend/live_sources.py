@@ -10,13 +10,14 @@ Switched on by default: NEWSNERD_LIVE_SOURCES=0 disables both legs,
 NEWSNERD_LIVE_WEATHER=0 / NEWSNERD_LIVE_SPORTS=0 gate each one. Never raises.
 """
 import json
+import math
 import os
 import re
 import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta, date
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; NewsNerd/1.0)"}
 TIMEOUT = 8
@@ -62,11 +63,11 @@ def _get_json(url, timeout=TIMEOUT):
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def _cached(key, fn):
+def _cached(key, fn, valid=None):
     now = time.time()
     with _cache_lock:
         hit = _cache.get(key)
-        if hit and now - hit[0] < CACHE_TTL:
+        if hit and now - hit[0] < CACHE_TTL and (valid is None or valid(hit[1])):
             return hit[1]
     value = fn()
     with _cache_lock:
@@ -111,7 +112,44 @@ def _wmo(code):
         return "unknown conditions"
 
 
-def _open_meteo(place):
+def _number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _forecast_day(question):
+    q = (question or "").lower()
+    # Do not silently substitute today's weather for unsupported horizons.
+    if re.search(r"day after tomorrow|\b(yesterday|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\d{4}-\d{2}-\d{2}", q):
+        return None
+    return 1 if re.search(r"\btomorrow\b", q) else 0
+
+
+def _provider_date(offset):
+    seconds = _number(offset)
+    if seconds is None or abs(seconds) > 14 * 3600:
+        return None
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).date()
+
+
+def _weather_cache_valid(items):
+    return bool(items) and all(
+        item.get("_weather_local_date") == str(_provider_date(item.get("_weather_offset")))
+        for item in items
+    )
+
+
+def _daily_value(daily, name, day):
+    values = daily.get(name)
+    return values[day] if isinstance(values, list) and len(values) > day else None
+
+
+def _open_meteo(place, day=0):
     geo = _get_json("https://geocoding-api.open-meteo.com/v1/search?" +
                     urllib.parse.urlencode(dict(name=place, count=1, language="en", format="json")))
     results = geo.get("results") or []
@@ -124,69 +162,100 @@ def _open_meteo(place):
         current="temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
         daily="temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
         timezone="auto", forecast_days=2)))
-    cur = fc.get("current") or {}
     daily = fc.get("daily") or {}
+    local_date = _provider_date(fc.get("utc_offset_seconds"))
+    target = str(local_date + timedelta(days=day)) if local_date else None
+    dates = daily.get("time") or []
+    index = dates.index(target) if target in dates and dates.count(target) == 1 else None
+    day_index = index if index is not None else len(dates)
+    hi = _number(_daily_value(daily, "temperature_2m_max", day_index))
+    lo = _number(_daily_value(daily, "temperature_2m_min", day_index))
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    parts = ["%.1f°C, %s" % (float(cur.get("temperature_2m", 0)), _wmo(cur.get("weather_code", 0)))]
-    if cur.get("relative_humidity_2m") is not None:
-        parts.append("humidity %s%%" % cur["relative_humidity_2m"])
-    if cur.get("wind_speed_10m") is not None:
-        parts.append("wind %s km/h" % cur["wind_speed_10m"])
-    title = "Weather in %s: %s" % (label, "; ".join(parts))
-    summary = "Current conditions in %s: %s." % (label, ", ".join(parts))
-    try:
-        hi = daily["temperature_2m_max"][0]; lo = daily["temperature_2m_min"][0]
-        pop = (daily.get("precipitation_probability_max") or [None])[0]
-        summary += " Today: %s–%s°C%s, %s." % (lo, hi, (", precipitation probability %s%%" % pop) if pop is not None else "",
-                                               _wmo((daily.get("weather_code") or [0])[0]))
-    except Exception:
-        pass
     url = "https://open-meteo.com/en/docs#latitude=%s&longitude=%s" % (g["latitude"], g["longitude"])
-    return [_item(title, summary, url, now, "Open-Meteo")]
+    if day:
+        if index is None or hi is None or lo is None:
+            return []
+        parts = ["%s–%s°C" % (lo, hi)]
+        pop = _number(_daily_value(daily, "precipitation_probability_max", day_index))
+        if pop is not None:
+            parts.append("precipitation probability %s%%" % pop)
+        code = _daily_value(daily, "weather_code", day_index)
+        if code is not None:
+            parts.append(_wmo(code))
+        title = "Weather forecast in %s for tomorrow (%s)" % (label, target)
+        summary = "Forecast for %s in %s (provider local date): %s." % (target, label, "; ".join(parts))
+    else:
+        cur = fc.get("current") or {}
+        temperature = _number(cur.get("temperature_2m"))
+        if temperature is None:
+            return []
+        parts = ["%s°C" % temperature]
+        if cur.get("weather_code") is not None:
+            parts.append(_wmo(cur["weather_code"]))
+        if _number(cur.get("relative_humidity_2m")) is not None:
+            parts.append("humidity %s%%" % cur["relative_humidity_2m"])
+        if _number(cur.get("wind_speed_10m")) is not None:
+            parts.append("wind %s km/h" % cur["wind_speed_10m"])
+        title = "Weather in %s: %s" % (label, "; ".join(parts))
+        summary = "Current conditions in %s: %s." % (label, ", ".join(parts))
+        if target and hi is not None and lo is not None:
+            summary += " Today (%s, provider local date): %s–%s°C." % (target, lo, hi)
+    item = _item(title, summary, url, now, "Open-Meteo")
+    if local_date:
+        item.update(_weather_local_date=str(local_date), _weather_offset=fc["utc_offset_seconds"])
+    return [item]
 
 
-def _wttr(place):
+def _wttr(place, day=0):
     d = _get_json("https://wttr.in/%s?format=j1" % urllib.parse.quote(place))
-    cur = (d.get("current_condition") or [{}])[0]
-    if not cur:
-        return []
     area = ", ".join(a.get("value", "") for a in (d.get("nearest_area") or [{}])[0].get("areaName", [])) or place
     country = ", ".join(c.get("value", "") for c in (d.get("nearest_area") or [{}])[0].get("country", []))
     label = area + (", " + country if country else "")
-    desc = ", ".join(w.get("value", "") for w in cur.get("weatherDesc", []))
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    parts = ["%s°C, %s" % (cur.get("temp_C", "?"), desc or "unknown"), "humidity %s%%" % cur.get("humidity", "?"),
-             "wind %s km/h" % cur.get("windspeedKmph", "?"), "feels like %s°C" % cur.get("FeelsLikeC", "?")]
-    title = "Weather in %s: %s" % (label, "; ".join(parts[:2]))
-    summary = "Current conditions in %s: %s." % (label, ", ".join(parts))
-    try:
+    if day:
+        # This response has no reliable timezone offset for validating tomorrow.
+        # Current-only fallback is safer than labelling a stale date as tomorrow.
+        return []
+    else:
+        cur = (d.get("current_condition") or [{}])[0]
+        temperature = _number(cur.get("temp_C"))
+        if temperature is None:
+            return []
+        desc = ", ".join(w.get("value", "") for w in cur.get("weatherDesc", []))
+        parts = ["%s°C" % temperature]
+        if desc:
+            parts.append(desc)
+        title = "Weather in %s: %s" % (label, "; ".join(parts))
+        summary = "Current conditions in %s: %s." % (label, ", ".join(parts))
         today = (d.get("weather") or [{}])[0]
-        summary += " Today: %s–%s°C." % (today.get("mintempC"), today.get("maxtempC"))
-    except Exception:
-        pass
+        if _number(today.get("mintempC")) is not None and _number(today.get("maxtempC")) is not None:
+            summary += " Today: %s–%s°C." % (today["mintempC"], today["maxtempC"])
     return [_item(title, summary, "https://wttr.in/" + urllib.parse.quote(place), now, "wttr.in")]
 
 
 def weather_items(question, max_items=1):
-    """Live weather for the place the question names, or []. Open-Meteo first, wttr.in fallback."""
+    """Weather for today/current or tomorrow only, without changing the requested day."""
     if not _on("NEWSNERD_LIVE_WEATHER") or not WEATHER_RE.search(question or ""):
         return []
+    day = _forecast_day(question)
     place = extract_place(question)
-    if not place:
+    if day is None or not place:
         return []
 
     def run():
         try:
-            items = _open_meteo(place)
+            items = _open_meteo(place, day)
             if items:
                 return items
         except Exception:
             pass
         try:
-            return _wttr(place)
+            return _wttr(place, day)
         except Exception:
             return []
-    return _cached(("weather", place.lower()), run)[:max_items]
+    items = _cached(("weather", place.lower(), day), run, valid=_weather_cache_valid)
+    return [{key: value for key, value in item.items() if not key.startswith("_weather_")}
+            for item in items[:max_items]]
 
 
 def detect_league(question):
