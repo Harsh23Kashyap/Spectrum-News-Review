@@ -1,3 +1,4 @@
+from test_weather_day import fixed_clock
 """Tests for live_sources: keyless live data (weather, sports scores) for intent-routed questions.
 All HTTP is mocked; integration points (free_news_sources, agentic_engine) are covered at the end."""
 import os
@@ -8,10 +9,10 @@ import live_sources as ls
 
 
 GEO_DELHI = {"results": [{"name": "Delhi", "country": "India", "latitude": 28.65, "longitude": 77.23}]}
-FORECAST = {"current": {"temperature_2m": 14.2, "relative_humidity_2m": 60, "apparent_temperature": 12.0,
+FORECAST = {"utc_offset_seconds":19800,"current": {"temperature_2m": 14.2, "relative_humidity_2m": 60, "apparent_temperature": 12.0,
                         "precipitation": 0.0, "weather_code": 0, "wind_speed_10m": 9.5},
-            "daily": {"temperature_2m_max": [22.4], "temperature_2m_min": [8.1],
-                      "precipitation_probability_max": [10], "weather_code": [1]}}
+            "daily": {"time":["2026-11-24","2026-11-25"], "temperature_2m_max": [22.4,23.4], "temperature_2m_min": [8.1,9.1],
+                      "precipitation_probability_max": [10,70], "weather_code": [1,63]}}
 WTTR = {"current_condition": [{"temp_C": "14", "FeelsLikeC": "12", "humidity": "60", "windspeedKmph": "9",
                                "weatherDesc": [{"value": "Clear"}], "precipMM": "0.0"}],
         "nearest_area": [{"areaName": [{"value": "Delhi"}], "country": [{"value": "India"}]}],
@@ -75,15 +76,15 @@ class WeatherItems(unittest.TestCase):
         self.assertEqual(len(items), 1)
         it = items[0]
         self.assertIn("Delhi, India", it["title"])
-        self.assertIn("14.2°C", it["title"])
-        self.assertIn("clear sky", it["title"])
+        self.assertIn("tomorrow (2026-11-25)", it["title"])
+        self.assertIn("rain", it["summary"])
         self.assertEqual(it["source"], "Open-Meteo")
         self.assertTrue(it["live_source"])
         for key in ("title", "title_original", "summary", "description_original", "url",
                     "published", "publishedAt", "source", "source_factuality"):
             self.assertIn(key, it)
-        self.assertIn("8.1–22.4°C", it["summary"])
-        self.assertIn("precipitation probability 10%", it["summary"])
+        self.assertIn("9.1–23.4°C", it["summary"])
+        self.assertIn("precipitation probability 70.0%", it["summary"])
 
     def test_wmo_code_text(self):
         fc = dict(FORECAST); fc["current"] = dict(FORECAST["current"], weather_code=95)
